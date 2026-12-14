@@ -1,20 +1,22 @@
 import { Hocuspocus } from '@hocuspocus/server';
 import { IncomingMessage } from 'http';
-import WebSocket from 'ws';
+import { WebSocket } from 'ws';
 import { AuthenticationExtension } from './extensions/authentication.extension';
 import { PersistenceExtension } from './extensions/persistence.extension';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { EnvironmentService } from '../integrations/environment/environment.service';
 import {
   createRetryStrategy,
   parseRedisUrl,
   RedisConfig,
+  resolveClientIp,
 } from '../common/helpers';
 import { LoggerExtension } from './extensions/logger.extension';
 import {
   RedisSyncExtension,
   SerializedHTTPRequest,
 } from './extensions/redis-sync';
+import { toWebRequest } from './extensions/redis-sync/redis-sync.types';
 import { WsSocketWrapper } from './extensions/redis-sync/ws-socket-wrapper';
 import RedisClient from 'ioredis';
 import { pack, unpack } from 'msgpackr';
@@ -28,7 +30,9 @@ import {
 
 @Injectable()
 export class CollaborationGateway {
+  private readonly logger = new Logger(CollaborationGateway.name);
   private readonly hocuspocus: Hocuspocus;
+  private readonly eventHandlers: CollabEventHandlers;
   private redisConfig: RedisConfig;
   // @ts-ignore
   private readonly redisSync: RedisSyncExtension<CollabEventHandlers> | null =
@@ -55,16 +59,21 @@ export class CollaborationGateway {
         this.loggerExtension,
       ],
     });
+    this.eventHandlers = this.collabEventsService.getHandlers(this.hocuspocus);
 
     if (this.withRedis) {
       // @ts-ignore
       this.redisSync = new RedisSyncExtension({
         redis: new RedisClient({
+          // The extension connects its publisher and subscriber duplicates.
+          lazyConnect: true,
           host: this.redisConfig.host,
           port: this.redisConfig.port,
+          username: this.redisConfig.username,
           password: this.redisConfig.password,
           db: this.redisConfig.db,
           family: this.redisConfig.family,
+          tls: this.redisConfig.tls,
           retryStrategy: createRetryStrategy(),
         }),
         serverId: `collab-${os?.hostname()}-${nanoid(10)}`,
@@ -72,7 +81,7 @@ export class CollaborationGateway {
         pack,
         unpack,
         // @ts-ignore
-        customEvents: this.collabEventsService.getHandlers(this.hocuspocus),
+        customEvents: this.eventHandlers,
       });
       this.hocuspocus.configuration.extensions.push(this.redisSync);
       // @ts-ignore
@@ -89,43 +98,60 @@ export class CollaborationGateway {
         'sec-websocket-protocol':
           request.headers['sec-websocket-protocol'] ?? '',
       },
-      socket: { remoteAddress: request.socket?.remoteAddress ?? '' },
+      socket: { remoteAddress: resolveClientIp(request) ?? '' },
     };
   }
 
-  handleConnection(client: WebSocket, request: IncomingMessage): any {
-    if (this.redisSync) {
-      const serializedHTTPRequest = this.serializeRequest(request);
-      const socketId = serializedHTTPRequest.headers['sec-websocket-key'];
+  private openSocket(socket: WsSocketWrapper, request: SerializedHTTPRequest) {
+    const relay = this.redisSync;
+    if (relay) {
+      const socketId = request.headers['sec-websocket-key'];
+      relay.onSocketOpen(socket, request);
+      return {
+        onMessage: (data: Buffer) => relay.onSocketMessage(request, data),
+        onClose: (code: number, reason: Buffer) =>
+          relay.onSocketClose(socketId, code, new Uint8Array(reason).buffer),
+      };
+    }
 
-      // Create wrapper socket that only receives events via emit()
-      // This prevents double-handling since Hocuspocus won't listen to raw WebSocket events
-      const wrappedSocket = new WsSocketWrapper(client);
+    const connection = this.hocuspocus.handleConnection(
+      socket,
+      toWebRequest(request),
+    );
+    return {
+      onMessage: (data: Buffer) =>
+        connection.handleMessage(new Uint8Array(data)),
+      onClose: (code: number, reason: Buffer) =>
+        connection.handleClose({ code, reason: reason.toString() }),
+    };
+  }
 
-      // Route through RedisSync extension (this calls handleConnection internally)
-      this.redisSync.onSocketOpen(wrappedSocket as any, serializedHTTPRequest);
-
-      // Forward raw WebSocket messages to the extension
-      client.on('message', (data: ArrayBuffer) => {
-        this.redisSync!.onSocketMessage(
-          wrappedSocket as any,
-          serializedHTTPRequest,
-          data,
-        );
+  handleConnection(client: WebSocket, request: IncomingMessage): void {
+    const onFailure = (err: unknown) => {
+      this.logger.error({ err }, 'Failed to handle collaboration WebSocket');
+      if (client.readyState === WebSocket.OPEN) client.close(1011);
+    };
+    try {
+      const connection = this.openSocket(
+        new WsSocketWrapper(client, onFailure),
+        this.serializeRequest(request),
+      );
+      client.on('message', async (data: Buffer) => {
+        try {
+          await connection.onMessage(data);
+        } catch (err) {
+          onFailure(err);
+        }
       });
-
-      // Forward close events
       client.on('close', (code: number, reason: Buffer) => {
-        this.redisSync!.onSocketClose(socketId, code, reason.buffer as ArrayBuffer);
+        try {
+          connection.onClose(code, reason);
+        } catch (err) {
+          onFailure(err);
+        }
       });
-
-      // Forward pong events for keepalive
-      client.on('pong', (data: Buffer) => {
-        wrappedSocket.emit('pong', data);
-      });
-    } else {
-      // Fallback to direct Hocuspocus connection
-      this.hocuspocus.handleConnection(client, request);
+    } catch (err) {
+      onFailure(err);
     }
   }
 
@@ -141,8 +167,24 @@ export class CollaborationGateway {
     eventName: TName,
     documentName: string,
     payload: Parameters<CollabEventHandlers[TName]>[1],
+    onlyIfOpen = false,
   ) {
-    return this.redisSync?.handleEvent(eventName, documentName, payload);
+    if (this.redisSync) {
+      return this.redisSync.handleEvent(
+        eventName,
+        documentName,
+        payload,
+        onlyIfOpen,
+      );
+    }
+    if (eventName !== 'getPageContent' && eventName !== 'applyBlockEdits')
+      return;
+    if (onlyIfOpen && !this.hocuspocus.documents.has(documentName)) return;
+    const handler = this.eventHandlers[eventName] as (
+      name: string,
+      data: typeof payload,
+    ) => ReturnType<CollabEventHandlers[TName]>;
+    return handler(documentName, payload);
   }
 
   openDirectConnection(documentName: string, context?: any) {
@@ -178,6 +220,7 @@ export class CollaborationGateway {
 
         if (this.hocuspocus.getDocumentsCount() === 0) resolve('');
         this.hocuspocus.closeConnections();
+        this.hocuspocus.flushPendingStores();
       } catch (error) {
         console.error(error);
       }

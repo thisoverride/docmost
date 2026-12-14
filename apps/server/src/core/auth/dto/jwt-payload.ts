@@ -7,6 +7,7 @@ export enum JwtType {
   API_KEY = 'api_key',
   PDF_RENDER = 'pdf_render',
   PDF_EXPORT_DOWNLOAD = 'pdf_export_download',
+  OAUTH_ACCESS = 'oauth_access',
 }
 export type JwtPayload = {
   sub: string;
@@ -39,6 +40,7 @@ export interface JwtMfaTokenPayload {
   sub: string;
   workspaceId: string;
   type: 'mfa_token';
+  ldapProviderId?: string;
 }
 
 export type JwtApiKeyPayload = {
@@ -58,4 +60,15 @@ export type JwtPdfExportDownloadPayload = {
   fileTaskId: string;
   workspaceId: string;
   type: 'pdf_export_download';
+};
+
+export type JwtOAuthPayload = {
+  sub: string;
+  workspaceId: string;
+  grantId: string;
+  scope: string;
+  aud: string;
+  iss: string;
+  jti: string;
+  type: JwtType.OAUTH_ACCESS;
 };

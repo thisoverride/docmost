@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import { SkipThrottle, ThrottlerGuard } from '@nestjs/throttler';
 import {
-  AI_CHAT_THROTTLER,
+  ALL_NAMED_THROTTLERS_SKIPPED,
   AUTH_THROTTLER,
 } from '../../integrations/throttle/throttler-names';
 import { LoginDto } from './dto/login.dto';
@@ -38,7 +38,7 @@ import {
   IAuditService,
 } from '../../integrations/audit/audit.service';
 
-@SkipThrottle({ [AI_CHAT_THROTTLER]: true })
+@SkipThrottle({ ...ALL_NAMED_THROTTLERS_SKIPPED, [AUTH_THROTTLER]: false })
 @UseGuards(ThrottlerGuard)
 @Controller('auth')
 export class AuthController {
@@ -154,6 +154,7 @@ export class AuthController {
     @Body() passwordResetDto: PasswordResetDto,
     @AuthWorkspace() workspace: Workspace,
   ) {
+    validateSsoEnforcement(workspace);
     const result = await this.authService.passwordReset(
       passwordResetDto,
       workspace,
@@ -178,6 +179,7 @@ export class AuthController {
     @Body() verifyUserTokenDto: VerifyUserTokenDto,
     @AuthWorkspace() workspace: Workspace,
   ) {
+    validateSsoEnforcement(workspace);
     return this.authService.verifyUserToken(verifyUserTokenDto, workspace.id);
   }
 

@@ -6,16 +6,20 @@ import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import WorkspaceInvitesTable from "@/features/workspace/components/members/components/workspace-invites-table.tsx";
 import useUserRole from "@/hooks/use-user-role.tsx";
-import { getAppName } from "@/lib/config.ts";
-import { Helmet } from "react-helmet-async";
 import { useTranslation } from "react-i18next";
 import { useAtom } from "jotai";
 import { workspaceAtom } from "@/features/user/atoms/current-user-atom.ts";
+import { DocumentTitle } from "@/components/ui/document-title.tsx";
+import { useWorkspaceInvitationsQuery } from "@/features/workspace/queries/workspace-query.ts";
 
 export default function WorkspaceMembers() {
   const { t } = useTranslation();
   const [segmentValue, setSegmentValue] = useState("members");
   const [workspace] = useAtom(workspaceAtom);
+  const { data: invitations } = useWorkspaceInvitationsQuery({ limit: 100 });
+  const pendingCount = invitations?.meta?.hasNextPage
+    ? `${invitations.items.length}+`
+    : invitations?.items.length;
   const [searchParams] = useSearchParams();
   const { isAdmin } = useUserRole();
   const navigate = useNavigate();
@@ -38,11 +42,7 @@ export default function WorkspaceMembers() {
 
   return (
     <>
-      <Helmet>
-        <title>
-          {t("Members")} - {getAppName()}
-        </title>
-      </Helmet>
+      <DocumentTitle title={t("Members")} />
       <SettingsTitle title={t("Members")} />
 
       {/* <WorkspaceInviteSection /> */}
@@ -57,7 +57,13 @@ export default function WorkspaceMembers() {
               label: t("Members") + ` (${workspace?.memberCount})`,
               value: "members",
             },
-            { label: t("Pending"), value: "invites" },
+            {
+              label:
+                pendingCount === undefined
+                  ? t("Pending")
+                  : t("Pending") + ` (${pendingCount})`,
+              value: "invites",
+            },
           ]}
           withItemsBorders={false}
         />
